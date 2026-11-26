@@ -8,10 +8,15 @@ const { HttpClient } = require("./lib/client");
 const { HlsProxy } = require("./lib/hlsProxy");
 const { KhdiamondScraper } = require("./lib/scraper");
 const { UserManager } = require("./lib/userManager");
-const { streamGDriveProxy } = require("./lib/gdrive");
+const { requireSecret, publicBase, registrationLimiter } = require("./lib/security");
 
 const app = express();
 const PORT = parseInt(process.env.PORT || "7070", 10);
+const signingSecret = requireSecret(process.env.PROXY_SECRET, "PROXY_SECRET");
+const encryptionSecret = requireSecret(process.env.USER_ENCRYPTION_SECRET, "USER_ENCRYPTION_SECRET");
+if (signingSecret === encryptionSecret) throw new Error("Use distinct signing and encryption secrets");
+const BASE = publicBase(process.env.PUBLIC_URL, PORT);
+const allowRegistration = registrationLimiter();
 
 app.use(cors({
   origin: "*",
@@ -19,38 +24,39 @@ app.use(cors({
   allowedHeaders: ["Content-Type", "Authorization", "Range", "X-Requested-With"]
 }));
 
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
+app.use(express.json({ limit: "8kb" }));
+app.use(express.urlencoded({ extended: false, limit: "8kb" }));
+app.use((req, res, next) => {
+  res.setHeader("Cache-Control", "private, no-store");
+  res.setHeader("Referrer-Policy", "no-referrer");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  // Shared-account and unauthenticated file access are disabled pending an entitlement review.
+  if (/^\/(?:api\/users|catalog(?:\/|\.json$)|list\.json$|meta\/|stream\/|gdrive\/|khboxmax\/|free\/)/.test(req.path)) return res.sendStatus(404);
+  next();
+});
 
 // Initialize Core Instances
 const defaultHttpClient = new HttpClient();
-const hlsProxy = new HlsProxy({ httpClient: defaultHttpClient });
+const hlsProxy = new HlsProxy({ httpClient: defaultHttpClient, secret: signingSecret });
 const userManager = new UserManager({
   defaultClient: defaultHttpClient,
   hlsProxy: hlsProxy,
-  secret: process.env.ADDON_SECRET || process.env.PROXY_SECRET,
+  secret: encryptionSecret,
 });
 hlsProxy.setUserManager(userManager);
 
 const defaultScraper = userManager.getScraper("");
 
-function getHostBase(req) {
-  if (process.env.PUBLIC_URL) {
-    return process.env.PUBLIC_URL.replace(/\/+$/, "");
-  }
-  const proto = req.headers["x-forwarded-proto"] || req.protocol || "http";
-  const host = req.headers["x-forwarded-host"] || req.get("host") || `localhost:${PORT}`;
-  return `${proto}://${host}`;
-}
+function getHostBase() { return BASE; }
 
 function parseExtra(extraStr) {
   if (!extraStr) return {};
-  const extra = {};
+  const extra = Object.create(null);
   const pairs = extraStr.split("&");
   for (const pair of pairs) {
     const [k, v] = pair.split("=");
     if (k && v) {
-      extra[decodeURIComponent(k)] = decodeURIComponent(v);
+      try { extra[decodeURIComponent(k)] = decodeURIComponent(v); } catch { /* malformed option */ }
     }
   }
   return extra;
@@ -62,7 +68,7 @@ app.use((req, res, next) => {
   res.on("finish", () => {
     const duration = Date.now() - start;
     if (req.path.includes("/stream/") || req.path.includes("/catalog/") || req.path.includes("/meta/")) {
-      console.log(`[HTTP] ${req.method} ${req.path} -> ${res.statusCode} (${duration}ms)`);
+      console.log(`[HTTP] ${req.method} ${req.path.replace(/^\/u\/[^/]+/, "/u/[redacted]")} -> ${res.statusCode} (${duration}ms)`);
     }
   });
   next();
@@ -111,7 +117,7 @@ app.get("/", (req, res) => {
         </div>
         <div class="btn-group">
           <a class="btn btn-primary" href="/configure">⚙️ Connect Personal KHDiamond Account</a>
-          <a class="btn btn-secondary" href="${installUrl}">⚡ Install Default Shared Addon</a>
+          <!-- Shared addon disabled pending access-control review. -->
         </div>
         <div class="code">${manifestUrl}</div>
       </div>
@@ -239,7 +245,7 @@ app.get("/configure", (req, res) => {
             alertBox.style.display = "block";
           } catch (err) {
             alertBox.className = "alert alert-error";
-            alertBox.textContent = "❌ " + err.message;
+            alertBox.textContent = "❌ " + "request failed";
             alertBox.style.display = "block";
           } finally {
             submitBtn.disabled = false;
@@ -263,8 +269,9 @@ app.get("/configure", (req, res) => {
 
 // ── API: REGISTER / LOGIN USER ──
 app.post("/api/register", async (req, res) => {
-  const { username, password } = req.body;
-  if (!username || !password) {
+  if (!allowRegistration()) return res.status(429).json({ success: false, error: "Try again later" });
+  const { username, password } = req.body || {};
+  if (typeof username !== "string" || typeof password !== "string" || !username.trim() || !password || username.length > 254 || password.length > 1024) {
     return res.status(400).json({ success: false, error: "Username and password required" });
   }
 
@@ -281,23 +288,19 @@ app.post("/api/register", async (req, res) => {
       manifestUrl,
     });
   } catch (err) {
-    console.error("[API] Registration error:", err.message);
-    res.status(401).json({ success: false, error: err.message });
+    console.error("[API] Registration error:", "request failed");
+    res.status(401).json({ success: false, error: "Request failed" });
   }
 });
 
 // ── API: LIST USERS (ADMIN/STATUS) ──
-app.get("/api/users", (req, res) => {
-  const users = userManager.listUsers();
-  res.json({ count: users.length, users });
-});
+app.get("/api/users", (req, res) => res.sendStatus(404));
 
 app.get("/health", (req, res) => {
   res.json({
     status: "ok",
     addon: manifest.id,
     version: manifest.version,
-    usersCount: userManager.listUsers().length,
     uptime: Math.floor(process.uptime()),
     timestamp: new Date().toISOString()
   });
@@ -315,15 +318,14 @@ app.get("/u/:token/manifest.json", (req, res) => {
     return res.status(404).json({ error: "User token not found" });
   }
 
-  const shortName = user.username.split("@")[0];
   const userManifest = {
     ...manifest,
     id: `org.khdiamond.addon.${token}`,
-    name: `KHDiamond [${shortName}]`,
-    description: `Khmer dubbed movies, series & trailers for ${user.username} (${user.unlockedCount || 0} unlocked titles)`
+    name: "KHDiamond Personal",
+    description: "Personal KHDiamond addon"
   };
 
-  res.setHeader("Cache-Control", "max-age=86400, public");
+  res.setHeader("Cache-Control", "private, no-store");
   res.json(userManifest);
 });
 
@@ -336,7 +338,7 @@ app.get("/u/:token/catalog/:type/:id/:extra?.json", async (req, res) => {
     return res.status(404).json({ error: "User token not found" });
   }
 
-  console.log(`[UserAddon:${token}] Catalog request: type=${type}, id=${id}, extra=`, extra);
+  console.log(`[UserAddon] Catalog request: type=${type}, id=${id}, extra=`, extra);
 
   try {
     const userScraper = userManager.getScraper(token);
@@ -344,10 +346,10 @@ app.get("/u/:token/catalog/:type/:id/:extra?.json", async (req, res) => {
       search: extra.search,
       skip: parseInt(extra.skip || "0", 10),
     });
-    res.setHeader("Cache-Control", "max-age=1800, public");
+    res.setHeader("Cache-Control", "private, no-store");
     res.json({ metas });
   } catch (err) {
-    console.error(`[UserAddon:${token}] Catalog error:`, err.message);
+    console.error(`[UserAddon] Catalog error:`, "request failed");
     res.json({ metas: [] });
   }
 });
@@ -367,12 +369,12 @@ app.get(["/u/:token/catalog.json", "/u/:token/list.json"], async (req, res) => {
     const includeSeriesEpisodes = req.query.episodes !== "false";
     const includeFree = req.query.free !== "false";
     const catalog = await userScraper.getSyncCatalog(hostBase, { includeSeriesEpisodes, includeFree });
-    res.setHeader("Cache-Control", "max-age=600, public");
+    res.setHeader("Cache-Control", "private, no-store");
     res.setHeader("Content-Type", "application/json; charset=utf-8");
     res.json(catalog);
   } catch (err) {
-    console.error(`[UserAddon:${token}] Sync catalog error:`, err.message);
-    res.status(500).json({ error: err.message });
+    console.error(`[UserAddon] Sync catalog error:`, "request failed");
+    res.status(500).json({ error: "Request failed" });
   }
 });
 
@@ -384,16 +386,16 @@ app.get("/u/:token/meta/:type/:id.json", async (req, res) => {
     return res.status(404).json({ error: "User token not found" });
   }
 
-  console.log(`[UserAddon:${token}] Meta request: type=${type}, id=${id}`);
+  console.log(`[UserAddon] Meta request: type=${type}, id=${id}`);
 
   try {
     const userScraper = userManager.getScraper(token);
     const meta = await userScraper.getMeta(type, id);
-    res.setHeader("Cache-Control", "max-age=3600, public");
+    res.setHeader("Cache-Control", "private, no-store");
     res.json({ meta });
   } catch (err) {
-    console.error(`[UserAddon:${token}] Meta error:`, err.message);
-    res.status(500).json({ error: err.message });
+    console.error(`[UserAddon] Meta error:`, "request failed");
+    res.status(500).json({ error: "Request failed" });
   }
 });
 
@@ -407,15 +409,15 @@ app.get("/u/:token/stream/:type/:id.json", async (req, res) => {
     return res.status(404).json({ error: "User token not found" });
   }
 
-  console.log(`[UserAddon:${token}] Stream request: type=${type}, id=${cleanId}`);
+  console.log(`[UserAddon] Stream request: type=${type}, id=${cleanId}`);
 
   try {
     const userScraper = userManager.getScraper(token);
     const streams = await userScraper.getStreams(type, cleanId, hostBase);
-    res.setHeader("Cache-Control", "max-age=1800, public");
+    res.setHeader("Cache-Control", "private, no-store");
     res.json({ streams });
   } catch (err) {
-    console.error(`[UserAddon:${token}] Stream error:`, err.message);
+    console.error(`[UserAddon] Stream error:`, "request failed");
     res.json({ streams: [] });
   }
 });
@@ -426,7 +428,7 @@ app.get("/u/:token/stream/:type/:id.json", async (req, res) => {
 
 // 1. MANIFEST
 app.get("/manifest.json", (req, res) => {
-  res.setHeader("Cache-Control", "max-age=86400, public");
+  res.setHeader("Cache-Control", "private, no-store");
   res.json(manifest);
 });
 
@@ -442,10 +444,10 @@ app.get("/catalog/:type/:id/:extra?.json", async (req, res) => {
       search: extra.search,
       skip: parseInt(extra.skip || "0", 10),
     });
-    res.setHeader("Cache-Control", "max-age=1800, public");
+    res.setHeader("Cache-Control", "private, no-store");
     res.json({ metas });
   } catch (err) {
-    console.error("[Addon] Catalog error:", err.message);
+    console.error("[Addon] Catalog error:", "request failed");
     res.json({ metas: [] });
   }
 });
@@ -463,12 +465,12 @@ app.get(["/catalog.json", "/list.json"], async (req, res) => {
     const includeSeriesEpisodes = req.query.episodes !== "false";
     const includeFree = req.query.free !== "false";
     const catalog = await userScraper.getSyncCatalog(hostBase, { includeSeriesEpisodes, includeFree });
-    res.setHeader("Cache-Control", "max-age=600, public");
+    res.setHeader("Cache-Control", "private, no-store");
     res.setHeader("Content-Type", "application/json; charset=utf-8");
     res.json(catalog);
   } catch (err) {
-    console.error("[Addon] Global sync catalog error:", err.message);
-    res.status(500).json({ error: err.message });
+    console.error("[Addon] Global sync catalog error:", "request failed");
+    res.status(500).json({ error: "Request failed" });
   }
 });
 
@@ -476,12 +478,12 @@ app.get(["/catalog.json", "/list.json"], async (req, res) => {
 app.get(["/khboxmax/catalog.json", "/free/catalog.json"], async (req, res) => {
   try {
     const freeItems = await defaultScraper.fetchKhboxmaxFreeMovies();
-    res.setHeader("Cache-Control", "max-age=1800, public");
+    res.setHeader("Cache-Control", "private, no-store");
     res.setHeader("Content-Type", "application/json; charset=utf-8");
     res.json(freeItems);
   } catch (err) {
-    console.error("[Addon] KhBoxMax free catalog error:", err.message);
-    res.status(500).json({ error: err.message });
+    console.error("[Addon] KhBoxMax free catalog error:", "request failed");
+    res.status(500).json({ error: "Request failed" });
   }
 });
 
@@ -492,11 +494,11 @@ app.get("/meta/:type/:id.json", async (req, res) => {
 
   try {
     const meta = await defaultScraper.getMeta(type, id);
-    res.setHeader("Cache-Control", "max-age=3600, public");
+    res.setHeader("Cache-Control", "private, no-store");
     res.json({ meta });
   } catch (err) {
-    console.error("[Addon] Meta error:", err.message);
-    res.status(500).json({ error: err.message });
+    console.error("[Addon] Meta error:", "request failed");
+    res.status(500).json({ error: "Request failed" });
   }
 });
 
@@ -510,10 +512,10 @@ app.get("/stream/:type/:id.json", async (req, res) => {
 
   try {
     const streams = await defaultScraper.getStreams(type, cleanId, hostBase);
-    res.setHeader("Cache-Control", "max-age=1800, public");
+    res.setHeader("Cache-Control", "private, no-store");
     res.json({ streams });
   } catch (err) {
-    console.error("[Addon] Stream error:", err.message);
+    console.error("[Addon] Stream error:", "request failed");
     res.json({ streams: [] });
   }
 });
@@ -530,11 +532,9 @@ app.get("/proxy/hls/playlist.m3u8", async (req, res) => {
 });
 
 // Google Drive Streaming Proxy Route
-app.get("/gdrive/file/:fileId/:filename", (req, res) => {
-  streamGDriveProxy(req.params.fileId, req, res, process.env.GDRIVE_API_KEY || "");
-});
+app.get("/gdrive/file/:fileId/:filename", (req, res) => res.sendStatus(404));
 
-app.listen(PORT, () => {
+app.listen(PORT, process.env.BIND_HOST || "127.0.0.1", () => {
   console.log(`[Addon] KHDiamond Stremio addon running at http://localhost:${PORT}`);
   console.log(`[Addon] Default Manifest: http://localhost:${PORT}/manifest.json`);
   console.log(`[Addon] Multi-User Configure: http://localhost:${PORT}/configure`);
