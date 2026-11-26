@@ -45,7 +45,7 @@ const userManager = new UserManager({
 });
 hlsProxy.setUserManager(userManager);
 
-const defaultScraper = userManager.getScraper("");
+// Shared account scraper intentionally not initialized.
 
 function getHostBase() { return BASE; }
 
@@ -68,7 +68,7 @@ app.use((req, res, next) => {
   res.on("finish", () => {
     const duration = Date.now() - start;
     if (req.path.includes("/stream/") || req.path.includes("/catalog/") || req.path.includes("/meta/")) {
-      console.log(`[HTTP] ${req.method} ${req.path.replace(/^\/u\/[^/]+/, "/u/[redacted]")} -> ${res.statusCode} (${duration}ms)`);
+      console.log(`[HTTP] ${req.method} [redacted path] -> ${res.statusCode} (${duration}ms)`);
     }
   });
   next();
@@ -338,7 +338,6 @@ app.get("/u/:token/catalog/:type/:id/:extra?.json", async (req, res) => {
     return res.status(404).json({ error: "User token not found" });
   }
 
-  console.log(`[UserAddon] Catalog request: type=${type}, id=${id}, extra=`, extra);
 
   try {
     const userScraper = userManager.getScraper(token);
@@ -386,7 +385,6 @@ app.get("/u/:token/meta/:type/:id.json", async (req, res) => {
     return res.status(404).json({ error: "User token not found" });
   }
 
-  console.log(`[UserAddon] Meta request: type=${type}, id=${id}`);
 
   try {
     const userScraper = userManager.getScraper(token);
@@ -409,7 +407,6 @@ app.get("/u/:token/stream/:type/:id.json", async (req, res) => {
     return res.status(404).json({ error: "User token not found" });
   }
 
-  console.log(`[UserAddon] Stream request: type=${type}, id=${cleanId}`);
 
   try {
     const userScraper = userManager.getScraper(token);
@@ -432,103 +429,19 @@ app.get("/manifest.json", (req, res) => {
   res.json(manifest);
 });
 
-// 2. CATALOG
-app.get("/catalog/:type/:id/:extra?.json", async (req, res) => {
-  const { type, id } = req.params;
-  const extra = parseExtra(req.params.extra);
-
-  console.log(`[Addon] Catalog request: type=${type}, id=${id}, extra=`, extra);
-
-  try {
-    const metas = await defaultScraper.getCatalog(type, id, {
-      search: extra.search,
-      skip: parseInt(extra.skip || "0", 10),
-    });
-    res.setHeader("Cache-Control", "private, no-store");
-    res.json({ metas });
-  } catch (err) {
-    console.error("[Addon] Catalog error:", "request failed");
-    res.json({ metas: [] });
-  }
-});
-
-// 2.5 Global Sync / Automation Catalog fallback
-app.get(["/catalog.json", "/list.json"], async (req, res) => {
-  const users = userManager.listUsers();
-  if (users.length === 0) {
-    return res.status(404).json({ error: "No users registered" });
-  }
-  const defaultToken = users[0].token;
-  const hostBase = getHostBase(req);
-  try {
-    const userScraper = userManager.getScraper(defaultToken);
-    const includeSeriesEpisodes = req.query.episodes !== "false";
-    const includeFree = req.query.free !== "false";
-    const catalog = await userScraper.getSyncCatalog(hostBase, { includeSeriesEpisodes, includeFree });
-    res.setHeader("Cache-Control", "private, no-store");
-    res.setHeader("Content-Type", "application/json; charset=utf-8");
-    res.json(catalog);
-  } catch (err) {
-    console.error("[Addon] Global sync catalog error:", "request failed");
-    res.status(500).json({ error: "Request failed" });
-  }
-});
-
-// 2.6 KhBoxMax Free Movies Dedicated Catalog
-app.get(["/khboxmax/catalog.json", "/free/catalog.json"], async (req, res) => {
-  try {
-    const freeItems = await defaultScraper.fetchKhboxmaxFreeMovies();
-    res.setHeader("Cache-Control", "private, no-store");
-    res.setHeader("Content-Type", "application/json; charset=utf-8");
-    res.json(freeItems);
-  } catch (err) {
-    console.error("[Addon] KhBoxMax free catalog error:", "request failed");
-    res.status(500).json({ error: "Request failed" });
-  }
-});
-
-// 3. META
-app.get("/meta/:type/:id.json", async (req, res) => {
-  const { type, id } = req.params;
-  console.log(`[Addon] Meta request: type=${type}, id=${id}`);
-
-  try {
-    const meta = await defaultScraper.getMeta(type, id);
-    res.setHeader("Cache-Control", "private, no-store");
-    res.json({ meta });
-  } catch (err) {
-    console.error("[Addon] Meta error:", "request failed");
-    res.status(500).json({ error: "Request failed" });
-  }
-});
-
-// 4. STREAM
-app.get("/stream/:type/:id.json", async (req, res) => {
-  const { type, id } = req.params;
-  const cleanId = id.replace(/\.json$/, "");
-  const hostBase = getHostBase(req);
-
-  console.log(`[Addon] Stream request: type=${type}, id=${cleanId}`);
-
-  try {
-    const streams = await defaultScraper.getStreams(type, cleanId, hostBase);
-    res.setHeader("Cache-Control", "private, no-store");
-    res.json({ streams });
-  } catch (err) {
-    console.error("[Addon] Stream error:", "request failed");
-    res.json({ streams: [] });
-  }
-});
+// Shared data routes intentionally not registered.
 
 // ── 5. HLS PROXY ROUTES (Handles both default & user-scoped tokens) ──
 app.get("/proxy/hls/master.m3u8", async (req, res) => {
   const hostBase = getHostBase(req);
-  await hlsProxy.handleMasterPlaylist(req, res, hostBase);
+  try { await hlsProxy.handleMasterPlaylist(req, res, hostBase); }
+  catch { if (!res.headersSent) res.status(403).send("Request rejected"); else res.end(); }
 });
 
 app.get("/proxy/hls/playlist.m3u8", async (req, res) => {
   const hostBase = getHostBase(req);
-  await hlsProxy.handleSubPlaylist(req, res, hostBase);
+  try { await hlsProxy.handleSubPlaylist(req, res, hostBase); }
+  catch { if (!res.headersSent) res.status(403).send("Request rejected"); else res.end(); }
 });
 
 // Google Drive Streaming Proxy Route
